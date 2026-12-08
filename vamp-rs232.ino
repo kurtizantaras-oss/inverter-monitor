@@ -752,15 +752,11 @@ void pollInverterOnce() {
 
   bool isBatteryMode = (inv.workMode == 3);
 
-  if (!switch_state) {
-    freePower = 0; currentPower = 0;
-  } else {
     freePower = pvPower - invPower;
     if (cfgFullChargeCurrentA > 0.0f && battV < cfgFullChargeVoltage) {
       freePower -= (int32_t)(battV * cfgFullChargeCurrentA);
     }
     freePower += (int32_t)cfgBattDischargeAllowW;
-  }
 
   static bool isBattLow = false;
   if (cfgBattOffVoltage > 0.0f) {
@@ -771,25 +767,23 @@ void pollInverterOnce() {
   const char* targMessage = "Все добре";
 
   if (!switch_state) {
-    freePower = 0; currentPower = 0;
+    currentPower = 0;
     targMessage = "Споживання вимкнено";
   } else if (!isBatteryMode) {
-    freePower = 0; currentPower = 0;
+    currentPower = 0;
     targMessage = "Інвертер споживає з розетки";
   } else if (isBattLow) {
-    freePower = 0; currentPower = 0;
+    currentPower = 0;
     targMessage = "Напруга акумулятора менше встановленого мінімуму";
   } else if (freePower < 0) {
     currentPower += freePower;
     if (currentPower < 0) currentPower = 0;
-    freePower = 0;
     targMessage = "Недостатньо потужності";
   } else if (battI < cfgFullChargeCurrentA && battV < cfgFullChargeVoltage) {
     int32_t deficitW = (int32_t)((cfgFullChargeCurrentA - battI) * battV);
     if (deficitW < cfgMaxAllocatedVA / 20) deficitW = cfgMaxAllocatedVA / 20;
     currentPower -= deficitW;
     if (currentPower < 0) currentPower = 0;
-    freePower = 0;
     targMessage = "Струм акумулятора менше мінімуму — зменшую потужність на 5%";
   } else if (freePower == 0) {
     targMessage = "Потужність на максимумі";
@@ -2719,7 +2713,7 @@ void setupWebServer() {
     requireLocalIP(r, [](AsyncWebServerRequest *req) {
       switch_state = !switch_state;
       if (!switch_state && dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        freePower = 0; currentPower = 0; PpowerHeater = 0; currentHeaterPercent = 0;
+        currentPower = 0; PpowerHeater = 0; currentHeaterPercent = 0;
         strncpy(targMessageGlobal, "Споживання вимкнено", sizeof(targMessageGlobal) - 1);
         targMessageGlobal[sizeof(targMessageGlobal) - 1] = '\0';
         xSemaphoreGive(dataMutex);
