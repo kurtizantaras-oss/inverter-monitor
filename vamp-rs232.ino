@@ -1,29 +1,9 @@
 /*
-* Inverter Monitor & Heater Controller — PI30 (QPIGS) for ECO II 4.2kW Plus
-* v8.6.13 — SSE + насос (power-gated) + post-run + история 7 суток
-*           + /history + счётчики энергии PV/Grid (кВт·ч, NVS, сброс)
-*           + Settings: блоки + подробные описания
-*           + UI: реальная мощность ТЭНа (actualTriacDuty, усреднённая за окно ШИМ)
-*           + energyGridWh только mode==2, nvsMutex, saveEnergy(), histStarted
-*           + сохранение истории в NVS (namespace "hist"), загрузка при старте
-*           + УБРАН pre-start: ТЭН греет сразу, как только насос запустился
-*           + FIX: target обнуляется при !pumpAllowed (ТЭН не греет в post-run)
-*           + FIX: NVS-история разбита на 2 ключа (b1/b2) — не теряется
-*           + FIX: currentPower обрезается до cfgMaxAllocatedVA
-*           + FIX: currentHeaterPercent сбрасывается при 3+ подряд неудачных опросах
-*           + FIX: saveEnergy раз в 10 мин + только при изменении (бережём NVS)
-*           + OPT: pi30_query → static char[] (без String в горячем пути)
-*           + OPT: pi30_parseQPIGS → const char* (без String)
-*           + OPT: защита от деления на 0 в triacTask (dutyTicks > 0)
-*           + UI: 3 темы (Dark / Light / Sunset), циклическое переключение
-*           + DUMP: читаемый дамп TX/RX (ASCII + HEX + расшифровка QPIGS по индексам)
-*           + FIX: автоскролл в /serial работает корректно + Clear чистит серверный буфер
-*           + FIX: /reset_energy теперь сбрасывает и счётчики, и историю
-*
-* QPIGS-раскладка (0-based индексы):
-*   0 gridV 1 gridHz 2 acOutV 3 acOutHz 4 acOutVA 5 acOutW 6 loadPct 7 busV
-*   8 battV 9 battChgA 10 battCap 11 tempC 12 pvCurrentA 13 pvVoltage 14 sccBattV
-*  15 battDischRaw 16 deviceStatus 17 fanOffset 18 eepromVer 19 pvPowerW 20 status2
+  Inverter Monitor & Heater Controller — PI30 (QPIGS) for ECO II 4.2kW Plus
+   QPIGS-раскладка (0-based индексы):
+    0 gridV 1 gridHz 2 acOutV 3 acOutHz 4 acOutVA 5 acOutW 6 loadPct 7 busV
+    8 battV 9 battChgA 10 battCap 11 tempC 12 pvCurrentA 13 pvVoltage 14 sccBattV
+   15 battDischRaw 16 deviceStatus 17 fanOffset 18 eepromVer 19 pvPowerW 20 status2
 */
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
@@ -44,17 +24,51 @@
 
 #define SERIAL_BUF_SIZE 4096
 
-constexpr uint32_t TRIAC_WINDOW_MS = 1000;
-constexpr uint32_t TRIAC_TICK_MS   = 10;
-constexpr uint32_t INVERTER_BAUD   = 2400;
 
-uint32_t cfgPumpPostrunMs  = 30000;
-int32_t  cfgPumpMinFreeW   = 0;
+constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS     = 12000;
+constexpr uint32_t WIFI_RECONNECT_INTERVAL_MS  = 10000;
+constexpr uint32_t RESTART_DELAY_MS            = 2000;
+constexpr uint32_t WEB_UPDATE_TIMEOUT_MS       = 30000;
+constexpr uint32_t ENERGY_SAVE_INTERVAL_MS     = 600000UL;
+constexpr float    DEFAULT_UPDATE_INTERVAL_SEC = 1.0f;
+
+volatile uint8_t currentTriacDuty     = 0;
+volatile uint8_t currentHeaterPercent = 0;
+volatile uint8_t actualTriacDuty      = 0;
+
+constexpr uint32_t TRIAC_WINDOW_MS = 2000;
+constexpr uint32_t TRIAC_TICK_MS   = 20;
+constexpr uint32_t INVERTER_BAUD   = 2400;
 
 constexpr uint32_t HIST_BUCKET_MS  = 30UL * 60UL * 1000UL;
 constexpr uint16_t HIST_BUCKETS    = 144;
 constexpr uint32_t HIST_PUSH_EVERY = 5UL * 60UL * 1000UL;
 constexpr uint16_t HIST_PER_DAY    = 48;
+
+uint32_t cfgPumpPostrunMs  = 30000;
+int32_t  cfgPumpMinFreeW   = 0;
+double   energyPvWh   = 0.0;
+double   energyGridWh = 0.0;
+uint32_t lastEnergyMs = 0;
+uint16_t cfgHeaterPowerVA     = 100;
+uint16_t cfgMaxAllocatedVA    = 100;
+float    cfgUpdateIntervalSec = DEFAULT_UPDATE_INTERVAL_SEC;
+float    cfgBattOffVoltage    = 27.00f;
+float    cfgBattHysteresisV   = 0.50f;
+float    cfgFullChargeCurrentA  = 0.00f;
+float    cfgFullChargeVoltage   = 29.00f;
+float    cfgBattDischargeAllowW = 0.00f;
+
+bool isBattLow = true;
+
+float battV = 0.00f, pvV = 0.00f, pvI = 0.00f;
+float invV  = 0.00f, invI = 0.00f, gridFreq = 0.00f, systemV = 0.00f;
+volatile int32_t freePower = 0, currentPower = 0, pvPower = 0, invPower = 0, PpowerHeater = 0;
+int32_t acOutVA = 0;
+float battI = 0.00f, battP = 0.00f;
+float battCapPct = 0.0f, battTempC = 0.0f;
+int32_t loadPercent = 0;
+
 
 struct HistBucket {
   int16_t  pv;
@@ -75,24 +89,10 @@ uint32_t   histAccN     = 0;
 uint32_t   lastHistPushMs = 0;
 uint32_t   lastHistSaveMs = 0;
 
-double   energyPvWh   = 0.0;
-double   energyGridWh = 0.0;
-uint32_t lastEnergyMs = 0;
-
-volatile uint8_t currentTriacDuty     = 0;
-volatile uint8_t currentHeaterPercent = 0;
-volatile uint8_t actualTriacDuty      = 0;
 volatile bool    pumpRunning          = false;
 
 TaskHandle_t triacTaskHandle    = nullptr;
 TaskHandle_t inverterTaskHandle = nullptr;
-
-constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS     = 12000;
-constexpr uint32_t WIFI_RECONNECT_INTERVAL_MS  = 10000;
-constexpr uint32_t RESTART_DELAY_MS            = 2000;
-constexpr uint32_t WEB_UPDATE_TIMEOUT_MS       = 30000;
-constexpr uint32_t ENERGY_SAVE_INTERVAL_MS     = 600000UL;
-constexpr float    DEFAULT_UPDATE_INTERVAL_SEC = 2.0f;
 
 SemaphoreHandle_t dataMutex     = nullptr;
 SemaphoreHandle_t inverterMutex = nullptr;
@@ -109,23 +109,6 @@ static double lastSavedEnergyGrid = -1.0;
 
 AsyncEventSource events("/events");
 volatile uint32_t dataVersion = 0;
-
-uint16_t cfgHeaterPowerVA     = 100;
-uint16_t cfgMaxAllocatedVA    = 100;
-float    cfgUpdateIntervalSec = DEFAULT_UPDATE_INTERVAL_SEC;
-float    cfgBattOffVoltage    = 27.00f;
-float    cfgBattHysteresisV   = 0.50f;
-float    cfgFullChargeCurrentA  = 0.00f;
-float    cfgFullChargeVoltage   = 29.00f;
-float    cfgBattDischargeAllowW = 0.00f;
-
-float battV = 0.00f, pvV = 0.00f, pvI = 0.00f;
-float invV  = 0.00f, invI = 0.00f, gridFreq = 0.00f, systemV = 0.00f;
-volatile int32_t freePower = 0, currentPower = 0, pvPower = 0, invPower = 0, PpowerHeater = 0;
-int32_t acOutVA = 0;
-float battI = 0.00f, battP = 0.00f;
-float battCapPct = 0.0f, battTempC = 0.0f;
-int32_t loadPercent = 0;
 
 volatile bool switch_state = false;
 static char targMessageGlobal[128] = "--";
@@ -249,9 +232,20 @@ static bool pi30_query(const char* cmd, char* out, size_t outSize,
       size_t ai = 0;
       for (size_t i = 0; i < respLen && ai < sizeof(ascii) - 1; i++) {
         char c = out[i];
-        if (c == '\r') { ascii[ai++] = '\\'; ascii[ai++] = 'r'; continue; }
-        if (c == '\n') { ascii[ai++] = '\\'; ascii[ai++] = 'n'; continue; }
-        if (c == 0x00) { ascii[ai++] = '.'; continue; }
+        if (c == '\r') {
+          ascii[ai++] = '\\';
+          ascii[ai++] = 'r';
+          continue;
+        }
+        if (c == '\n') {
+          ascii[ai++] = '\\';
+          ascii[ai++] = 'n';
+          continue;
+        }
+        if (c == 0x00) {
+          ascii[ai++] = '.';
+          continue;
+        }
         ascii[ai++] = (c >= 32 && c < 127) ? c : '.';
       }
       ascii[ai] = '\0';
@@ -360,7 +354,7 @@ static int pi30_parseQMOD(const char* resp, size_t respLen) {
   switch (resp[1]) {
     case 'P': return 0;  case 'S': return 1;  case 'L': return 2;
     case 'B': return 3;  case 'F': return 4;  case 'H': return 5;
-    case 'D': return 6;  default:  return -1;
+  case 'D': return 6;  default:  return -1;
   }
 }
 
@@ -398,7 +392,7 @@ void loadSettings() {
   preferences.begin("settings", true);
   cfgHeaterPowerVA       = preferences.getUShort("heaterVA", 100);
   cfgMaxAllocatedVA      = preferences.getUShort("maxAllocVA", 100);
-  cfgUpdateIntervalSec   = constrain(preferences.getFloat("updIntSec", DEFAULT_UPDATE_INTERVAL_SEC), 0.5f, 10.0f);
+  cfgUpdateIntervalSec   = constrain(preferences.getFloat("updIntSec", DEFAULT_UPDATE_INTERVAL_SEC), 0.1f, 10.0f);
   cfgBattOffVoltage      = constrain(preferences.getFloat("battOffV", 27.0f), 20.0f, 80.0f);
   cfgBattHysteresisV     = constrain(preferences.getFloat("battHystV", 0.5f), 0.0f, 10.0f);
   cfgFullChargeCurrentA  = constrain(preferences.getFloat("chgCurA", 0.0f), -100.0f, 100.0f);
@@ -648,7 +642,7 @@ static void pushDataToClients() {
   doc["invV"]    = invV;
   doc["invI"]    = invI;
   doc["invVA"]   = (int)acOutVA;
-  doc["invPower"]= (int)invPower;
+  doc["invPower"] = (int)invPower;
   doc["battV"]   = battV;
   doc["battI"]   = battI;
   doc["battP"]   = battP;
@@ -752,17 +746,38 @@ void pollInverterOnce() {
 
   bool isBatteryMode = (inv.workMode == 3);
 
-    freePower = pvPower - invPower;
-    if (cfgFullChargeCurrentA > 0.0f && battV < cfgFullChargeVoltage) {
-      freePower -= (int32_t)(battV * cfgFullChargeCurrentA);
-    }
+  // get freepower
+  freePower = pvPower - invPower;
+  // zapas dlya akb otnimaem
+  if (cfgFullChargeCurrentA > 0.0f && battV < cfgFullChargeVoltage) {
+    freePower -= (int32_t)(battV * cfgFullChargeCurrentA);
+  }
+  // dobavil razreshennuyu moshnost iz akb
+  if (cfgBattDischargeAllowW > 0.0f ) {
     freePower += (int32_t)cfgBattDischargeAllowW;
+  }
+  // zapas dlya nasosa otnimaem
+  if (cfgPumpMinFreeW > 0.0f ) {
+    freePower -= (int32_t)cfgPumpMinFreeW;
+  }
 
-  static bool isBattLow = false;
+  // esli napryagenie bolshe zaryada - vozmogno est eshe kakoyto istochnic tipa 2-e pople pv
+  if (cfgFullChargeCurrentA > 0.0f && battV > cfgFullChargeVoltage) {
+    freePower = pvPower;
+  }
+
+  //bool isBattLow = true; default
   if (cfgBattOffVoltage > 0.0f) {
-    if (battV < cfgBattOffVoltage) isBattLow = true;
-    else if (battV >= cfgBattOffVoltage + cfgBattHysteresisV) isBattLow = false;
-  } else isBattLow = false;
+    const float upper = cfgBattOffVoltage + fmaxf(cfgBattHysteresisV, 0.0f);
+    if (isBattLow) {
+      if (battV >= upper) isBattLow = false;
+    } else {
+      if (battV < cfgBattOffVoltage) isBattLow = true;
+    }
+  } else {
+    isBattLow = false; // или false — зависит от политики
+  }
+
 
   const char* targMessage = "Все добре";
 
@@ -771,6 +786,7 @@ void pollInverterOnce() {
     targMessage = "Споживання вимкнено";
   } else if (!isBatteryMode) {
     currentPower = 0;
+    freePower = 0;
     targMessage = "Інвертер споживає з розетки";
   } else if (isBattLow) {
     currentPower = 0;
@@ -779,35 +795,40 @@ void pollInverterOnce() {
     currentPower += freePower;
     if (currentPower < 0) currentPower = 0;
     targMessage = "Недостатньо потужності";
-  } else if (battI < cfgFullChargeCurrentA && battV < cfgFullChargeVoltage) {
-    int32_t deficitW = (int32_t)((cfgFullChargeCurrentA - battI) * battV);
-    if (deficitW < cfgMaxAllocatedVA / 20) deficitW = cfgMaxAllocatedVA / 20;
-    currentPower -= deficitW;
-    if (currentPower < 0) currentPower = 0;
-    targMessage = "Струм акумулятора менше мінімуму — зменшую потужність на 5%";
-  } else if (freePower == 0) {
-    targMessage = "Потужність на максимумі";
-  } else {
-    if (currentPower >= cfgMaxAllocatedVA) {
-      currentPower = cfgMaxAllocatedVA;
-      targMessage = "Потужність обрізано до максимуму";
-    } else if (freePower > cfgMaxAllocatedVA / 20) {
-      currentPower += cfgMaxAllocatedVA / 20;
-      if (currentPower > cfgMaxAllocatedVA) currentPower = cfgMaxAllocatedVA;
-      targMessage = "Потужність збільшена на 5%";
-    } else {
+  } else if (freePower >= 0) {
+    //esli freePower >= 0
+    // schitaem deficitw na akb
+    int32_t deficitW = 0;
+    if (cfgFullChargeCurrentA > 0 && battI < cfgFullChargeCurrentA ) {
+      deficitW = ((cfgFullChargeCurrentA - battI) * battV);
+    }
+    freePower += deficitW;
+
+    // esli currentPower maloe to umenshaem na nego
+    if (freePower < cfgMaxAllocatedVA / 20) {
       currentPower += freePower;
-      if (currentPower > cfgMaxAllocatedVA) currentPower = cfgMaxAllocatedVA;
-      targMessage = "Потужність збільшено";
+      targMessage = "Змінюємо потужність на залишок вільної потужності";
+    } else if (freePower == 0) {
+      currentPower += freePower;
+      targMessage = "потужність стабілізовано";
+    } else {
+      currentPower += cfgMaxAllocatedVA / 20;
+      targMessage = "Змінюємо потужність на 5%";
     }
   }
 
-  if (currentPower > cfgMaxAllocatedVA) currentPower = cfgMaxAllocatedVA;
+  if (currentPower >= cfgMaxAllocatedVA) {
+    currentPower = cfgMaxAllocatedVA;
+    targMessage = "Потужність на максимумі виділеної з інвертора";
+  }
+
   if (currentPower < 0) currentPower = 0;
   PpowerHeater = currentPower;
-  if (cfgHeaterPowerVA > 0)
+  if (cfgHeaterPowerVA > 0) {
     currentHeaterPercent = constrain((PpowerHeater * 100) / cfgHeaterPowerVA, 0, 100);
-  else currentHeaterPercent = 0;
+  } else {
+    currentHeaterPercent = 0;
+  }
 
   strncpy(targMessageGlobal, targMessage, sizeof(targMessageGlobal) - 1);
   targMessageGlobal[sizeof(targMessageGlobal) - 1] = '\0';
@@ -836,7 +857,10 @@ void pollInverterOnce() {
 
   {
     uint32_t nowMs = millis();
-    if (!histStarted) { histWinStart = nowMs; histStarted = true; }
+    if (!histStarted) {
+      histWinStart = nowMs;
+      histStarted = true;
+    }
     histAccPv   += (int32_t)pvPower;
     histAccInv  += (int32_t)invPower;
     histAccBatt += (int32_t)battP;
@@ -2013,7 +2037,7 @@ body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,-ap
 <div class="desc">
 Як часто ESP32 надсилає запит <code>QPIGS</code>. Рекомендовано <code>1.0</code>–<code>3.0</code> сек.
 </div>
-<input type="number" id="updIntSec" min="0.5" max="10" step="0.1" value="2">
+<input type="number" id="updIntSec" min="0.2" max="10" step="0.1" value="1">
 </div>
 </div>
 </div>
